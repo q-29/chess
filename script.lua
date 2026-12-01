@@ -22,9 +22,12 @@ local DEFAULT_CONFIG = {
     flipHintZ       = false,
     useChessAPI     = false,
     engineSource    = "Auto",
-    engineDepth     = 12,
+    engineDepth     = 15,
     gameBotProfile  = 6,
-    watchedTableId  = nil,   -- nil = own match, otherwise a table ID
+    localDepth      = 7,
+    localTime       = 8,
+    hintBothSides   = true,
+    autoMove        = false,
 }
 _G.ChessAPI_Config = type(_G.ChessAPI_Config) == "table" and _G.ChessAPI_Config or {}
 for k, v in pairs(DEFAULT_CONFIG) do
@@ -130,41 +133,6 @@ local function getCurrentTableData()
     return nil, nil, nil
 end
 
-local function getTableDataById(targetId)
-    if targetId == nil then return nil, nil, nil end
-    local ok, result = pcall(function() return GetAll:InvokeServer() end)
-    if ok and type(result) == "table" then
-        for tableId, data in pairs(result) do
-            if type(data) == "table" and tostring(tableId) == tostring(targetId) then
-                local color = nil
-                if isLocalSeat(data, "white") then color = 1
-                elseif isLocalSeat(data, "black") then color = -1 end
-                return tonumber(tableId) or tableId, data, color
-            end
-        end
-    end
-    return nil, nil, nil
-end
-
-local function getActiveTableData()
-    local watched = _G.ChessAPI_Config.watchedTableId
-    if watched ~= nil then
-        local tid, data, color = getTableDataById(watched)
-        if data then return tid, data, color end
-    end
-    return getCurrentTableData()
-end
-
-local function describeSeat(data, color)
-    local seat = data[color]
-    if type(seat) == "table" then
-        return seat.name or seat.username or seat.displayName or "?"
-    elseif type(seat) == "string" then return seat end
-    local top = data[color == "white" and "seatedWhite" or "seatedBlack"]
-    if type(top) == "string" then return top end
-    return "?"
-end
-
 local function parseUCI(uci)
     if type(uci) ~= "string" or #uci < 4 then return nil end
     local fromFile = string.byte(uci:sub(1,1)) - 96
@@ -175,160 +143,6 @@ local function parseUCI(uci)
     return { fromFile=fromFile, fromRank=fromRank, toFile=toFile, toRank=toRank }
 end
 
--- Extended UCI parse that preserves promotion suffix (e7e8q)
-local function parseUCIExtended(uci)
-    if type(uci) ~= "string" or #uci < 4 then return nil end
-    local fromFile = string.byte(uci:sub(1,1):lower()) - 96
-    local fromRank = tonumber(uci:sub(2,2))
-    local toFile   = string.byte(uci:sub(3,3):lower()) - 96
-    local toRank   = tonumber(uci:sub(4,4))
-    if not (fromFile and fromRank and toFile and toRank) then return nil end
-    if fromFile < 1 or fromFile > 8 or toFile < 1 or toFile > 8
-        or fromRank < 1 or fromRank > 8 or toRank < 1 or toRank > 8 then
-        return nil
-    end
-    local promo = #uci >= 5 and uci:sub(5,5):lower() or nil
-    if promo and not ({ n = true, b = true, r = true, q = true })[promo] then
-        promo = nil
-    end
-    return { fromFile=fromFile, fromRank=fromRank, toFile=toFile, toRank=toRank, promo=promo }
-end
-
--- Is (1-based) square attacked by any piece of the given color?
-local function isSquareAttacked(board, sq, byWhiteAttacker)
-    local f = (sq - 1) % 8 + 1
-    local r = math.floor((sq - 1) / 8) + 1
-    local sign = byWhiteAttacker and 1 or -1
-    local function at(ff, rr)
-        if ff < 1 or ff > 8 or rr < 1 or rr > 8 then return 0 end
-        return board[(rr - 1) * 8 + ff] or 0
-    end
-    local pawnRank = byWhiteAttacker and (r - 1) or (r + 1)
-    if at(f - 1, pawnRank) == PAWN * sign or at(f + 1, pawnRank) == PAWN * sign then return true end
-    for _, d in ipairs({{-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}}) do
-        if at(f + d[1], r + d[2]) == KNIGHT * sign then return true end
-    end
-    for df = -1, 1 do
-        for dr = -1, 1 do
-            if (df ~= 0 or dr ~= 0) and at(f + df, r + dr) == KING * sign then return true end
-        end
-    end
-    for _, d in ipairs({{1,0},{-1,0},{0,1},{0,-1}}) do
-        local ff, rr = f + d[1], r + d[2]
-        while ff >= 1 and ff <= 8 and rr >= 1 and rr <= 8 do
-            local p = at(ff, rr)
-            if p ~= 0 then
-                if p == ROOK * sign or p == QUEEN * sign then return true end
-                break
-            end
-            ff, rr = ff + d[1], rr + d[2]
-        end
-    end
-    for _, d in ipairs({{1,1},{1,-1},{-1,1},{-1,-1}}) do
-        local ff, rr = f + d[1], r + d[2]
-        while ff >= 1 and ff <= 8 and rr >= 1 and rr <= 8 do
-            local p = at(ff, rr)
-            if p ~= 0 then
-                if p == BISHOP * sign or p == QUEEN * sign then return true end
-                break
-            end
-            ff, rr = ff + d[1], rr + d[2]
-        end
-    end
-    return false
-end
-
--- Convert UCI ("g1f3", "e7e8q", "e1g1") to SAN ("Nf3", "e8=Q+", "O-O")
--- legalArray = data.legal (used for disambiguation). analyzerMate = result.mate.
-local function uciToSAN(board, uci, legalArray, analyzerMate)
-    local p = parseUCIExtended(uci)
-    if not p then return uci end
-    local from = (p.fromRank - 1) * 8 + p.fromFile
-    local to   = (p.toRank - 1) * 8 + p.toFile
-    local piece = board[from] or 0
-    if piece == 0 then return uci end
-    local absPiece = math.abs(piece)
-    local isWhite  = piece > 0
-
-    local isCastling = (absPiece == KING and math.abs(p.toFile - p.fromFile) >= 2)
-    local isKingside = (p.toFile > p.fromFile)
-    local target = board[to] or 0
-    local san
-
-    if isCastling then
-        san = isKingside and "O-O" or "O-O-O"
-    else
-        local dest   = string.char(96 + p.toFile) .. tostring(p.toRank)
-        local letter = ({ [1]="", [2]="N", [3]="B", [4]="R", [5]="Q", [6]="K" })[absPiece]
-
-        local isCapture = (target ~= 0 and (target > 0) ~= isWhite)
-        if absPiece == PAWN and p.fromFile ~= p.toFile and target == 0 then isCapture = true end
-
-        local disambig = ""
-        if legalArray and absPiece ~= PAWN and absPiece ~= KING then
-            local hasAmbiguity, sameFile, sameRank = false, false, false
-            for _, code in ipairs(legalArray) do
-                if type(code) == "number" and code < 10000 then
-                    local oFrom, oTo = math.floor(code / 100), code % 100
-                    if oTo == to and oFrom ~= from and oFrom >= 1 and oFrom <= 64 and (board[oFrom] or 0) == piece then
-                        hasAmbiguity = true
-                        local oFile = (oFrom - 1) % 8 + 1
-                        local oRank = math.floor((oFrom - 1) / 8) + 1
-                        if oFile == p.fromFile then sameFile = true end
-                        if oRank == p.fromRank then sameRank = true end
-                    end
-                end
-            end
-            if hasAmbiguity then
-                if     not sameFile then disambig = string.char(96 + p.fromFile)
-                elseif not sameRank then disambig = tostring(p.fromRank)
-                else                     disambig = string.char(96 + p.fromFile) .. tostring(p.fromRank) end
-            end
-        end
-
-        if absPiece == PAWN then
-            san = (isCapture and (string.char(96 + p.fromFile) .. "x") or "") .. dest
-            if p.promo then san = san .. "=" .. p.promo:upper() end
-        else
-            san = letter .. disambig .. (isCapture and "x" or "") .. dest
-        end
-    end
-
-    -- Check / mate suffix (simulate the move)
-    local promoMap = { n=KNIGHT, b=BISHOP, r=ROOK, q=QUEEN }
-    local newBoard = table.clone(board)
-    newBoard[from] = 0
-    if isCastling then
-        local kingDestFile = isKingside and 7 or 3
-        local rookFromFile = isKingside and 8 or 1
-        local rookDestFile = isKingside and 6 or 4
-        local kingDestSq = (p.fromRank - 1) * 8 + kingDestFile
-        local rookFromSq = (p.fromRank - 1) * 8 + rookFromFile
-        local rookDestSq = (p.fromRank - 1) * 8 + rookDestFile
-        if math.abs(newBoard[rookFromSq] or 0) == ROOK then
-            newBoard[rookDestSq] = newBoard[rookFromSq]
-            newBoard[rookFromSq] = 0
-        end
-        newBoard[kingDestSq] = piece
-    else
-        local promoVal = p.promo and promoMap[p.promo]
-        newBoard[to] = promoVal and (isWhite and promoVal or -promoVal) or piece
-        if absPiece == PAWN and p.fromFile ~= p.toFile and target == 0 then
-            newBoard[to + (isWhite and -8 or 8)] = 0
-        end
-    end
-
-    local oppKing = KING * (isWhite and -1 or 1)
-    local kingSq
-    for i = 1, 64 do if newBoard[i] == oppKing then kingSq = i; break end end
-    local inCheck = kingSq and isSquareAttacked(newBoard, kingSq, isWhite) or false
-    local isMateInOne = inCheck and ((isWhite and analyzerMate == 1) or (not isWhite and analyzerMate == -1))
-
-    if isMateInOne then san = san .. "#"
-    elseif inCheck then san = san .. "+" end
-    return san
-end
-
 -- Board discovery -----------------------------------------------------------------
 -- Real structure: Workspace.ChessTables.<TableModel>.Board  (Part, ~3.4 studs)
 --                 Workspace.ChessTables.<TableModel>.Squares.<1..64> (0.375 studs)
@@ -337,7 +151,6 @@ local _manualBoard = nil
 local _tableCache  = nil
 local _tableCacheId = nil
 local _activeTableId = nil
-local _onWatchChanged = nil
 
 local function describeTable(inst)
     if not inst or not inst.Parent then return nil end
@@ -371,10 +184,7 @@ end
 local function resolveTable(preferredTableId)
     if preferredTableId ~= nil then
         local tablesRoot = workspace:FindFirstChild("ChessTables")
-        local preferred = tablesRoot and (
-            tablesRoot:FindFirstChild("ChessTable_" .. tostring(preferredTableId))
-            or tablesRoot:FindFirstChild(tostring(preferredTableId))
-        )
+        local preferred = tablesRoot and tablesRoot:FindFirstChild("ChessTable_" .. tostring(preferredTableId))
         local exact = preferred and describeTable(preferred)
         if exact then
             _tableCache, _tableCacheId = exact, preferredTableId
@@ -436,6 +246,30 @@ local function getSquareFrame(t, file, rank)
     local zOff = (rank - 4.5) * sqZ
     local yOff = size.Y / 2 + 0.03
     return cf * CFrame.new(xOff, yOff, zOff), sqX, sqZ
+end
+
+-- Submits a move through the game's own board API (same path the 2D board uses).
+local function submitMove(uci, legalSet)
+    local parsed = parseUCI(uci)
+    if not parsed then return false, "unreadable move" end
+    local from = (parsed.fromRank - 1) * 8 + parsed.fromFile
+    local to   = (parsed.toRank - 1) * 8 + parsed.toFile
+    if not legalSet then return false, "no live legal move list" end
+    if not legalSet[from * 100 + to] then return false, "move is not in the server legal list" end
+
+    local promo = nil
+    local promoChar = uci:sub(5, 5)
+    if promoChar and promoChar ~= "" then
+        promo = ({ n = 2, b = 3, r = 4, q = 5 })[promoChar:lower()]
+    end
+
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    local api = playerGui and playerGui:FindFirstChild("Board2DApi")
+    if not api then return false, "board API unavailable" end
+
+    local ok, result = pcall(function() return api:Invoke("move", from, to, promo) end)
+    if not ok then return false, tostring(result) end
+    return true, result
 end
 
 local function clearMoveHighlight()
@@ -643,8 +477,17 @@ local function analyzeViaGameEngine(position, options)
     end
 
     local profileIndex = math.clamp(math.floor(tonumber(options.gameBotProfile) or 6), 1, #(ChessAI.Bots or {}))
-    local profile = ChessAI.Bots and ChessAI.Bots[profileIndex]
-    if not profile then return nil, "in-game bot profile unavailable" end
+    local preset = ChessAI.Bots and ChessAI.Bots[profileIndex]
+    if not preset then return nil, "in-game bot profile unavailable" end
+    -- Custom search profile: full strength, no noise or deliberate blunders.
+    local profile = {
+        name = "Local search",
+        depth = math.clamp(math.floor(tonumber(options.localDepth) or 7), 1, 8),
+        time = math.clamp(tonumber(options.localTime) or 8, 1, 20),
+        noise = 0,
+        blunder = 0,
+        q = true,
+    }
     local okChoice, move = pcall(ChessAI.chooseMove, ChessEngine.copy(state), profile)
     if not okChoice then return nil, "game AI error: " .. tostring(move) end
     if type(move) ~= "table" or not move.from or not move.to then return nil, "game AI returned no move" end
@@ -657,12 +500,11 @@ local function analyzeViaGameEngine(position, options)
     -- rootScore is from the side-to-move viewpoint; normalize for display.
     local evalWhite = (tonumber(move.rootScore) or ChessAI.evaluate(state)) / 100
     if state.turn == -1 then evalWhite = -evalWhite end
-    local bot = ChessAI.Bots[profileIndex]
     return {
-        eval = evalWhite, mate = nil, depth = bot.depth, san = nil, lan = lan,
+        eval = evalWhite, mate = nil, depth = profile.depth, san = nil, lan = lan,
         continuationArr = { lan },
         winChance = 50 + 50 * (2 / (1 + math.exp(-3.68208 * evalWhite)) - 1),
-        text = string.format("(ChessBlox built-in bot AI · %s · depth %d; %.2fs · single move)", bot.name, bot.depth, os.clock() - t0),
+        text = string.format("(ChessBlox local search · depth %d · %.1fs · single move)", profile.depth, os.clock() - t0),
     }, nil
 end
 
@@ -672,7 +514,7 @@ local SOURCE_CHOICES = { "Auto", "In-game ChessBlox", "Lichess", "Stockfish", "C
 -- Auto tries the in-game bot AI first, followed by cloud sources.
 local function analyzePosition(fen, options, liveData)
     local chosen = _G.ChessAPI_Config.engineSource or "Auto"
-    local autoOrder = { "Lichess", "In-game ChessBlox", "Stockfish", "ChessDB" }
+    local autoOrder = { "Lichess", "Stockfish", "In-game ChessBlox", "ChessDB" }
     local order = {}
     if chosen ~= "Auto" then
         if chosen == "Lichess" then
@@ -807,6 +649,7 @@ local function createAnalysisUI()
     local analysisStartedAt = nil
     local analysisToken = 0
     local lastSuggestedMove = nil
+    local autoMoveDone = {}
     local dbg = { ticks = 0, analyses = 0, lastSkip = "none" }
     _G.ChessAPI_Debug = dbg
 
@@ -818,142 +661,14 @@ local function createAnalysisUI()
     local fenBox = posSection:TextView({ Id="fenDisplay", Default="Fetching position...", Lines=2, Code=true })
     local boardDisplay = posSection:TextView({ Id="boardDisplay", Default="Board preview will appear here", Lines=8, Code=true })
 
-    local refreshNow
-    local analyzeBtn, resultBox, evalBadge, engineInfo, winBar
-
-    local function resetWatchState()
-        lastAnalyzedSignature = ""
-        lastSuggestedMove = nil
-        failedRetryAfter = {}
-        analysisToken += 1
-        isAnalyzing = false
-        analysisStartedAt = nil
-        if analyzeBtn and analyzeBtn.SetActionText then analyzeBtn:SetActionText("Analyze") end
-        _tableCache = nil
-        _tableCacheId = nil
-        _activeTableId = nil
-        clearMoveHighlight()
-        if refreshNow then refreshNow() end
-    end
-    _onWatchChanged = resetWatchState
-
-    local function sortTableIds(ids)
-        table.sort(ids, function(a, b)
-            local na, nb = tonumber(a), tonumber(b)
-            if na and nb then return na < nb end
-            return tostring(a) < tostring(b)
-        end)
-    end
-
-    local function buildTableChoices()
-        local choices = { "My match" }
-        local ok, result = pcall(function() return GetAll:InvokeServer() end)
-        if ok and type(result) == "table" then
-            local entries = {}
-            for tableId, data in pairs(result) do
-                if type(data) == "table" then
-                    table.insert(entries, { id = tostring(tableId), data = data })
-                end
-            end
-            table.sort(entries, function(a, b)
-                local na, nb = tonumber(a.id), tonumber(b.id)
-                if na and nb then return na < nb end
-                return a.id < b.id
-            end)
-            for _, item in ipairs(entries) do
-                table.insert(choices, string.format("%s: %s vs %s",
-                    item.id, describeSeat(item.data, "white"), describeSeat(item.data, "black")))
-            end
-        end
-        return choices
-    end
-
-    local matchSection = analysisTab:Section({
-        Title = "Watch Match",
-        Description = "Spectate any active table. Auto-analysis runs on every position change.",
-    })
-    local initialChoices = buildTableChoices()
-    local initialDefault = "My match"
-    if _G.ChessAPI_Config.watchedTableId ~= nil then
-        local prefix = tostring(_G.ChessAPI_Config.watchedTableId) .. ":"
-        for _, choice in ipairs(initialChoices) do
-            if choice:sub(1, #prefix) == prefix then
-                initialDefault = choice
-                break
-            end
-        end
-    end
-    local dropdownReady = false
-    local watchDropdown = matchSection:Dropdown({
-        Id = "watchTable",
-        Text = "Active matches",
-        Options = initialChoices,
-        Default = initialDefault,
-        Callback = function(v)
-            if not dropdownReady then return end
-            if not v or v == "My match" then
-                _G.ChessAPI_Config.watchedTableId = nil
-            else
-                local id = v:match("^([^:]+):")
-                _G.ChessAPI_Config.watchedTableId = id and (tonumber(id) or id) or nil
-            end
-            resetWatchState()
-        end,
-    })
-    dropdownReady = true
-    matchSection:Button({
-        Id = "refreshTables", Text = "Refresh table list",
-        Callback = function()
-            local choices = buildTableChoices()
-            if type(watchDropdown.SetOptions) == "function" then
-                pcall(function() watchDropdown:SetOptions(choices) end)
-            else
-                print("[ChessAPI] Active tables:\n  " .. table.concat(choices, "\n  "))
-                window:Notify({ Title = "Table list (console)", Content = tostring(#choices) .. " entries printed", Kind = "Info" })
-            end
-        end,
-    })
-    matchSection:Button({
-        Id = "cycleMatch", Text = "Cycle to next match",
-        Callback = function()
-            local ok, result = pcall(function() return GetAll:InvokeServer() end)
-            if not ok or type(result) ~= "table" then return end
-            local ids = {}
-            for id, data in pairs(result) do
-                if type(data) == "table" then table.insert(ids, tostring(id)) end
-            end
-            if #ids == 0 then
-                window:Notify({ Title = "No active tables", Content = "No chess tables returned by server.", Kind = "Warning" })
-                return
-            end
-            sortTableIds(ids)
-            local current = tostring(_G.ChessAPI_Config.watchedTableId or "")
-            local idx = 1
-            for i, id in ipairs(ids) do if id == current then idx = i % #ids + 1; break end end
-            _G.ChessAPI_Config.watchedTableId = tonumber(ids[idx]) or ids[idx]
-            resetWatchState()
-            window:Notify({ Title = "Now watching", Content = "Table " .. ids[idx], Kind = "Success" })
-        end,
-    })
-    matchSection:Button({
-        Id = "watchOwn", Text = "Watch my match",
-        Callback = function()
-            _G.ChessAPI_Config.watchedTableId = nil
-            resetWatchState()
-        end,
-    })
-
     local btnSection    = analysisTab:Section({ Title = "Quick Actions", Description = "Refresh, select a board, or manage move hints." })
+    local analyzeBtn, resultBox, evalBadge, engineInfo, winBar
 
     local function refreshBoardView(tableId, data, myColor, copyFen)
         if not data or not data.board then
             currentFEN, currentSignature = "", ""
             _activeTableId = nil
             clearMoveHighlight()
-            turnStatusLabel:Set("Waiting for table...")
-            turnStatusLabel:SetKind("Secondary")
-            fenBox:SetText("Waiting for live position...")
-            boardDisplay:SetText("Board preview will appear here")
             return nil, false, ""
         end
         local fen = boardToFEN(data.board, data.turn, data.castle, data.ep, data.halfmove, data.fullmove)
@@ -964,10 +679,7 @@ local function createAnalysisUI()
         if sig ~= currentSignature then clearMoveHighlight() end
         currentFEN, currentSignature = fen, sig
         fenBox:SetText(fen)
-        local statusSuffix = isMyTurn and "Your turn"
-            or (myColor and "Opponent")
-            or "Spectating"
-        turnStatusLabel:Set(string.format("%s to move · %s", (data.turn == 1) and "White" or "Black", statusSuffix))
+        turnStatusLabel:Set(string.format("%s to move · %s", (data.turn == 1) and "White" or "Black", isMyTurn and "Your turn" or "Opponent"))
         turnStatusLabel:SetKind(isMyTurn and "Success" or "Secondary")
         boardDisplay:SetText(renderASCIIBoard(data.board, myColor))
         if copyFen then pcall(function() setclipboard(fen) end) end
@@ -985,7 +697,7 @@ local function createAnalysisUI()
         end
         evalBadge:Set(evalText)
         evalBadge:SetKind(kind)
-        engineInfo:SetValue("Best move", result.san or result.lan or "—")
+        engineInfo:SetValue("Best move", result.lan or "—")
         engineInfo:SetValue("Depth", result.depth and tostring(result.depth) or "—")
         engineInfo:SetValue("Win chance", tonumber(result.winChance) and string.format("%.0f%%", result.winChance) or "—")
         engineInfo:SetValue("Source", tostring(source or "—"))
@@ -1002,7 +714,7 @@ local function createAnalysisUI()
         winBar:Set(0)
     end
 
-    local function runAnalysis(fenToAnalyze, sigToMark, turn, silentOnFail, legalSet, positionData)
+    local function runAnalysis(fenToAnalyze, sigToMark, turn, silentOnFail, legalSet, positionData, isMyTurn)
         if isAnalyzing or not fenToAnalyze then return end
         isAnalyzing = true
         analysisStartedAt = os.clock()
@@ -1021,22 +733,19 @@ local function createAnalysisUI()
                 turn = turn,
                 depth = _G.ChessAPI_Config.engineDepth,
                 gameBotProfile = _G.ChessAPI_Config.gameBotProfile,
+                localDepth = _G.ChessAPI_Config.localDepth,
+                localTime = _G.ChessAPI_Config.localTime,
             }, positionData)
             if not window.Alive then return end
-            if myToken ~= analysisToken then return end
             isAnalyzing = false
             analysisStartedAt = nil
             if analyzeBtn.SetActionText then analyzeBtn:SetActionText("Analyze") end
+            if myToken ~= analysisToken then return end
 
             if okReq and result then
-                -- Convert the best move to SAN for display
-                local moveUci = result.lan or (result.continuationArr and result.continuationArr[1])
-                if moveUci and positionData and positionData.board then
-                    result.san = uciToSAN(positionData.board, moveUci, positionData.legal, tonumber(result.mate))
-                end
-                result.lan = moveUci
                 if sigToMark then lastAnalyzedSignature = sigToMark; failedRetryAfter[sigToMark] = nil end
                 local text = formatAnalysis(result, turn)
+                local moveUci = result.lan or (result.continuationArr and result.continuationArr[1])
                 if moveUci and legalSet then
                     local code = uciCode(moveUci)
                     if code and not legalSet[code] then
@@ -1047,6 +756,15 @@ local function createAnalysisUI()
                 showSummary(result, source)
                 lastSuggestedMove = moveUci
                 if moveUci then applyMoveHighlight(moveUci) end
+                if _G.ChessAPI_Config.autoMove and isMyTurn and moveUci and sigToMark and not autoMoveDone[sigToMark] then
+                    autoMoveDone[sigToMark] = true
+                    local played, playErr = submitMove(moveUci, legalSet)
+                    if played then
+                        window:Notify({ Title = "Auto Move", Content = "Played " .. tostring(moveUci) .. ".", Kind = "Success" })
+                    else
+                        window:Notify({ Title = "Auto Move blocked", Content = tostring(playErr), Kind = "Warning" })
+                    end
+                end
                 if source and source ~= "Lichess" then
                     window:Notify({ Title = "Fallback engine", Content = "Lichess had no cached eval; used " .. tostring(source) .. ".", Kind = "Info" })
                 end
@@ -1061,10 +779,10 @@ local function createAnalysisUI()
         end)
     end
 
-    refreshNow = function()
-        local tableId, data, myColor = getActiveTableData()
+    local function refreshNow()
+        local tableId, data, myColor = getCurrentTableData()
         local fen, isMyTurn, sig = refreshBoardView(tableId, data, myColor, false)
-        local t = resolveTable(tableId)
+        local t = resolveTable()
         boardLabel:SetText("Board: " .. (t and t.name or "not detected") .. (t and t.squares and " (squares)" or ""))
         return fen, isMyTurn, sig, data
     end
@@ -1097,11 +815,11 @@ local function createAnalysisUI()
     analyzeBtn = engineSection:Button({
         Id="analyzeBtn", Text="Analyze", ActionText="Analyze", Style = "Primary",
         Callback = function()
-            local tableId, data, myColor = getActiveTableData()
+            local tableId, data, myColor = getCurrentTableData()
             _liveAnalysisData = data
             if data and data.board then
                 local fen, _, sig = refreshBoardView(tableId, data, myColor, false)
-                runAnalysis(fen, sig, data.turn, false, legalMoveSet(data), data)
+                runAnalysis(fen, sig, data.turn, false, legalMoveSet(data), data, myColor ~= nil and data.turn == myColor)
             else
                 resultBox:SetText("No live chess position found.")
             end
@@ -1125,6 +843,8 @@ local function createAnalysisUI()
     local settingsSection = settingsTab:Section({ Title = "Analysis preferences", Description = "Choose automatic analysis, hint display, and engine behavior." })
     settingsSection:Toggle({ Id="autoWatch", Text="Auto-Watch Board & Turn", Default = _G.ChessAPI_Config.autoWatch, Callback = function(v) _G.ChessAPI_Config.autoWatch = v end })
     settingsSection:Toggle({ Id="autoAnalyze", Text="Auto-Analyze On My Turn", Default = _G.ChessAPI_Config.autoAnalyze, Callback = function(v) _G.ChessAPI_Config.autoAnalyze = v end })
+    settingsSection:Toggle({ Id="hintBothSides", Text="Show best-move hint on both turns", Default = _G.ChessAPI_Config.hintBothSides, Callback = function(v) _G.ChessAPI_Config.hintBothSides = v end })
+    settingsSection:Toggle({ Id="autoMove", Text="Auto Move (plays only on your turn)", Default = _G.ChessAPI_Config.autoMove, Callback = function(v) _G.ChessAPI_Config.autoMove = v end })
     settingsSection:Toggle({ Id="showHint", Text="Show Best Move On Board", Default = _G.ChessAPI_Config.showMoveHint, Callback = function(v) _G.ChessAPI_Config.showMoveHint = v; if not v then clearMoveHighlight() end end })
     settingsSection:Slider({ Id="variants", Text="Variants (MultiPV)", Min=1, Max=5, Step=1, Default = _G.ChessAPI_Config.variants, Callback = function(v) _G.ChessAPI_Config.variants = math.floor(v) end })
     settingsSection:Dropdown({
@@ -1135,12 +855,27 @@ local function createAnalysisUI()
     })
     settingsSection:Slider({ Id="engineDepth", Text="Stockfish depth", Min=6, Max=15, Step=1, Default = _G.ChessAPI_Config.engineDepth, Callback = function(v) _G.ChessAPI_Config.engineDepth = math.floor(v) end })
     local botNames = { "Pebble", "Rookie Rex", "Knightly Nia", "Bishop Bo", "Castle Cass", "Grandmaster Gus", "Robby Fisher" }
+    local strengthPresets = {
+        { name = "Fast (depth 4)", depth = 4, time = 3 },
+        { name = "Balanced (depth 6)", depth = 6, time = 6 },
+        { name = "Strong (depth 7)", depth = 7, time = 8 },
+        { name = "Maximum (depth 8)", depth = 8, time = 12 },
+    }
+    local currentPreset = strengthPresets[3].name
+    for _, preset in ipairs(strengthPresets) do
+        if preset.depth == _G.ChessAPI_Config.localDepth and preset.time == _G.ChessAPI_Config.localTime then currentPreset = preset.name end
+    end
     settingsSection:Dropdown({
-        Id="gameBotProfile", Text="In-game AI strength",
-        Options = botNames,
-        Default = botNames[math.clamp(math.floor(_G.ChessAPI_Config.gameBotProfile or 6), 1, #botNames)],
+        Id="localStrength", Text="Local engine strength",
+        Options = { strengthPresets[1].name, strengthPresets[2].name, strengthPresets[3].name, strengthPresets[4].name },
+        Default = currentPreset,
         Callback = function(name)
-            for i, botName in ipairs(botNames) do if botName == name then _G.ChessAPI_Config.gameBotProfile = i break end end
+            for _, preset in ipairs(strengthPresets) do
+                if preset.name == name then
+                    _G.ChessAPI_Config.localDepth = preset.depth
+                    _G.ChessAPI_Config.localTime = preset.time
+                end
+            end
         end,
     })
 
@@ -1187,31 +922,31 @@ local function createAnalysisUI()
         local ok, err = pcall(function()
             dbg.ticks += 1
             if not _G.ChessAPI_Config.autoWatch then dbg.lastSkip = "autoWatch off"; return end
-            local tableId, data, myColor = getActiveTableData()
+            local tableId, data, myColor = getCurrentTableData()
             if not data or not data.board then dbg.lastSkip = "no table data"; return end
             _liveAnalysisData = data
             local fen, isMyTurn, sig = refreshBoardView(tableId, data, myColor, false)
-            local t = resolveTable(tableId)
+            local t = resolveTable()
             boardLabel:SetText("Board: " .. (t and t.name or "not detected") .. (t and t.squares and " (squares)" or ""))
             local retryReady = (failedRetryAfter[sig] == nil) or (os.clock() >= failedRetryAfter[sig])
-            local watching = _G.ChessAPI_Config.watchedTableId ~= nil
-            if not isMyTurn and not watching then dbg.lastSkip = "not my turn"; return end
-            if not _G.ChessAPI_Config.autoAnalyze then dbg.lastSkip = "autoAnalyze off"; return end
             if data.status ~= "playing" then dbg.lastSkip = "status " .. tostring(data.status); return end
+            local shouldAnalyze = (isMyTurn and (_G.ChessAPI_Config.autoAnalyze or _G.ChessAPI_Config.autoMove))
+                or (not isMyTurn and _G.ChessAPI_Config.hintBothSides)
+            if not shouldAnalyze then
+                dbg.lastSkip = isMyTurn and "autoAnalyze off" or "opponent hints off"
+                return
+            end
             if sig == lastAnalyzedSignature then dbg.lastSkip = "already analyzed"; return end
             if not retryReady then dbg.lastSkip = "retry wait"; return end
             if isAnalyzing then dbg.lastSkip = "busy"; return end
             dbg.lastSkip = "analyzing"
-            runAnalysis(fen, sig, data.turn, true, legalMoveSet(data), data)
+            runAnalysis(fen, sig, data.turn, true, legalMoveSet(data), data, isMyTurn)
         end)
         busy = false
         if not ok then warn("[ChessAPI] watch: " .. tostring(err)) end
     end)
     window:Give(heartbeat)
-    window:OnDestroy(function()
-        if _onWatchChanged == resetWatchState then _onWatchChanged = nil end
-        clearMoveHighlight()
-    end)
+    window:OnDestroy(function() clearMoveHighlight() end)
 
     return window
 end
@@ -1225,10 +960,14 @@ _G.ChessAPI = {
         print(extractBody(resp) or tostring(resp), ok)
     end,
     testHighlight = function(uci) return applyMoveHighlight(uci or "e2e4") end,
+    playMove = function(uci)
+        local _, data = getCurrentTableData()
+        return submitMove(uci, data and legalMoveSet(data))
+    end,
     analyzeFEN = function(fen, turn, suppliedPosition)
         local liveData = suppliedPosition
         if type(liveData) ~= "table" then
-            local _, currentData = getActiveTableData()
+            local _, currentData = getCurrentTableData()
             liveData = currentData
         end
         return analyzePosition(fen, {
@@ -1239,23 +978,20 @@ _G.ChessAPI = {
         }, liveData)
     end,
     testEngine = function()
-        local _, data = getActiveTableData()
+        local _, data = getCurrentTableData()
         local fen = _G.ChessAPI.getFEN()
         if not fen then print("[ChessAPI] no position"); return end
         local turn = (data and data.turn) or 1
         local result, err, source = analyzePosition(fen, { variants = _G.ChessAPI_Config.variants, turn = turn, depth = _G.ChessAPI_Config.engineDepth, gameBotProfile = _G.ChessAPI_Config.gameBotProfile }, data)
-        if result then
-            local moveUci = result.lan or (result.continuationArr and result.continuationArr[1])
-            local san = (moveUci and data and data.board) and uciToSAN(data.board, moveUci, data.legal, tonumber(result.mate)) or moveUci
-            print("[ChessAPI] " .. tostring(source) .. " -> " .. tostring(san) .. " eval " .. tostring(result.eval) .. " depth " .. tostring(result.depth))
+        if result then print("[ChessAPI] " .. tostring(source) .. " -> " .. tostring(result.lan) .. " eval " .. tostring(result.eval) .. " depth " .. tostring(result.depth))
         else print("[ChessAPI] all engines failed: " .. tostring(err)) end
     end,
     clearHighlight = function() clearMoveHighlight() end,
     getFEN = function()
-        local _, d = getActiveTableData()
+        local _, d = getCurrentTableData()
         return d and d.board and boardToFEN(d.board, d.turn, d.castle, d.ep, d.halfmove, d.fullmove) or nil
     end,
-    findTable = function() return resolveTable(_activeTableId) end,
+    findTable = function() return resolveTable() end,
     -- setBoard() with no argument starts the click picker; pass an Instance or a name.
     setBoard = function(target)
         if target == nil then
@@ -1277,82 +1013,6 @@ _G.ChessAPI = {
         _activeTableId = nil
         print("[ChessAPI] board set to " .. d.name)
         return true
-    end,
-    listTables = function()
-        local ok, result = pcall(function() return GetAll:InvokeServer() end)
-        if not ok or type(result) ~= "table" then
-            print("[ChessAPI] Could not fetch tables")
-            return {}
-        end
-        local list = {}
-        for tableId, data in pairs(result) do
-            if type(data) == "table" then
-                local entry = {
-                    id      = tonumber(tableId) or tableId,
-                    white   = describeSeat(data, "white"),
-                    black   = describeSeat(data, "black"),
-                    turn    = data.turn,
-                    status  = data.status,
-                }
-                table.insert(list, entry)
-            end
-        end
-        table.sort(list, function(a, b)
-            local na, nb = tonumber(a.id), tonumber(b.id)
-            if na and nb then return na < nb end
-            return tostring(a.id) < tostring(b.id)
-        end)
-        for _, entry in ipairs(list) do
-            print(string.format("[ChessAPI] Table %s  W:%s  B:%s  turn:%s  status:%s",
-                tostring(entry.id), entry.white, entry.black,
-                tostring(entry.turn), tostring(entry.status)))
-        end
-        return list
-    end,
-    watchTable = function(tableId)
-        if tableId == nil or tableId == "" or tableId == "my" then
-            _G.ChessAPI_Config.watchedTableId = nil
-            if _onWatchChanged then
-                _onWatchChanged()
-            else
-                _tableCache, _tableCacheId, _activeTableId = nil, nil, nil
-                clearMoveHighlight()
-            end
-            print("[ChessAPI] Watching own match")
-            return true
-        end
-        local tid = getTableDataById(tableId)
-        if tid == nil then
-            print("[ChessAPI] No such table: " .. tostring(tableId) .. " (use listTables())")
-            return false
-        end
-        _G.ChessAPI_Config.watchedTableId = tid
-        if _onWatchChanged then
-            _onWatchChanged()
-        else
-            _tableCache, _tableCacheId, _activeTableId = nil, nil, nil
-            clearMoveHighlight()
-        end
-        print("[ChessAPI] Now watching table " .. tostring(tid))
-        return true
-    end,
-    unwatch = function()
-        _G.ChessAPI_Config.watchedTableId = nil
-        if _onWatchChanged then
-            _onWatchChanged()
-        else
-            _tableCache, _tableCacheId, _activeTableId = nil, nil, nil
-            clearMoveHighlight()
-        end
-        print("[ChessAPI] Watching own match")
-    end,
-    toSAN = function(uciMove)
-        local _, data = getActiveTableData()
-        if not data or not data.board then
-            print("[ChessAPI] No live board")
-            return uciMove
-        end
-        return uciToSAN(data.board, uciMove, data.legal)
     end,
 }
 
